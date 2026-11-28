@@ -1298,6 +1298,36 @@ const PPPOE_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/i;
 const manilaDay = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
 const addNote = (notes, line) => (notes ? notes + '\n' : '') + line;
 
+/* Modem pulled out (non-payment, cancelled): the subscriber's pin is marked
+   disconnected with a note. If the drop cable was removed too, the NAP port is
+   freed for the next subscriber. The PPPoE stays on the pin (billing still has it
+   on the old record); the next installation with that modem takes it over.
+     body: { username, reason, ticketId, freePort } */
+router.post('/pppoe-pullout', async (req, res, next) => {
+  const b = req.body || {};
+  const u = String(b.username || '').trim().toLowerCase();
+  if (!PPPOE_RE.test(u)) return bad(res, 'a valid PPPoE username is required');
+  const why = `modem pulled out — ${clean(b.reason) || 'no reason given'}${b.ticketId ? ' (' + clean(b.ticketId) + ')' : ''} ${manilaDay()}`;
+  try {
+    const out = await withTx(async (client) => {
+      const rows = (await client.query('SELECT * FROM subscribers WHERE lower(pppoe_username) = $1 FOR UPDATE', [u])).rows;
+      if (!rows.length) return { ok: true, status: 'skipped', detail: `no pin on the map carries ${u}` };
+      const sub = rows[0];
+      const already = (sub.notes || '').includes(why);
+      let portFreed = false;
+      if (b.freePort && sub.port_id) {
+        await client.query(`UPDATE ports SET status = 'free', reserved_for = NULL, reserved_at = NULL WHERE id = $1`, [sub.port_id]);
+        await client.query('UPDATE subscribers SET port_id = NULL WHERE id = $1', [sub.id]);
+        portFreed = true;
+      }
+      await client.query(`UPDATE subscribers SET status = 'disconnected', notes = $2, updated_at = now() WHERE id = $1`,
+        [sub.id, already ? sub.notes : addNote(sub.notes, why)]);
+      return { ok: true, status: 'done', detail: `${sub.name}'s pin marked disconnected${portFreed ? ' and its NAP port freed' : ''}` };
+    });
+    res.json(out);
+  } catch (e) { next(e); }
+});
+
 router.post('/pppoe-swap', async (req, res, next) => {
   const b = req.body || {};
   const from = String(b.from || '').trim().toLowerCase();
